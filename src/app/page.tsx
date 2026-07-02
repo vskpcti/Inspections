@@ -18,6 +18,7 @@ import {
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { useRouter } from 'next/navigation';
 
 // Type declarations
 interface Asset {
@@ -156,6 +157,20 @@ const triggerDownload = (blob: Blob, filename: string) => {
 };
 
 export default function Home() {
+  const router = useRouter();
+
+  // Auth guard — redirect to /login if not authenticated
+  useEffect(() => {
+    if (typeof window !== 'undefined' && localStorage.getItem('scor_auth') !== 'true') {
+      router.replace('/login');
+    }
+  }, [router]);
+
+  const handleLogout = () => {
+    localStorage.removeItem('scor_auth');
+    router.replace('/login');
+  };
+
   // Navigation & Tabs
   const [activeView, setActiveView] = useState<'DASHBOARD' | 'OFFICERS'>('DASHBOARD');
   const [activeTab, setActiveTab] = useState<'STATIONS' | 'GATES' | 'OTHERS'>('STATIONS');
@@ -208,6 +223,11 @@ export default function Home() {
   const [officerYearlyData, setOfficerYearlyData] = useState<OfficerYearly[]>([]);
   const [officerMonthlyData, setOfficerMonthlyData] = useState<OfficerMonthly[]>([]);
   const [officerBreakdownData, setOfficerBreakdownData] = useState<any[]>([]);
+  const [officerDetailedBreakdown, setOfficerDetailedBreakdown] = useState<any[]>([]);
+  const [selectedOfficerDesignation, setSelectedOfficerDesignation] = useState<string>('');
+  const [selectedPeriod, setSelectedPeriod] = useState<'monthly' | 'quarterly' | 'annually'>('monthly');
+  const [showMonthlySummaryTable, setShowMonthlySummaryTable] = useState<boolean>(false);
+  const [showMonthlyProgressTable, setShowMonthlyProgressTable] = useState<boolean>(false);
 
   // Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -243,6 +263,12 @@ export default function Home() {
         setOfficerYearlyData(data.yearly);
         setOfficerMonthlyData(data.monthly);
         setOfficerBreakdownData(data.breakdown || []);
+        setOfficerDetailedBreakdown(data.detailedBreakdown || []);
+
+        // Set default officer designation if none selected
+        if (data.monthly && data.monthly.length > 0) {
+          setSelectedOfficerDesignation(prev => prev || data.monthly[0].designation);
+        }
       }
     } catch (err) {
       console.error('Error fetching officers metrics:', err);
@@ -387,6 +413,138 @@ export default function Home() {
     return { total: filteredAssets.length, done, pending };
   };
   const filteredCounts = getFilteredCounts();
+
+  // Helper calculations for the selected officer dashboard
+  const getSelectedOfficerDashboardData = () => {
+    if (!selectedOfficerDesignation) return null;
+
+    // Find the officer in officerMonthlyData to get their grade
+    const officerInfo = officerMonthlyData.find(o => o.designation === selectedOfficerDesignation) ||
+      officerYearlyData.find(o => o.designation === selectedOfficerDesignation);
+    if (!officerInfo) return null;
+
+    const grade = officerInfo.grade;
+    const isJAGorSS = (grade === 'JA_GRADE' || grade === 'SR_SCALE');
+
+    // Get targets based on period
+    let targets: { [key: string]: number } = {};
+    if (selectedPeriod === 'monthly') {
+      targets = {
+        station_day: isJAGorSS ? 2 : 4,
+        station_night: 1,
+        lc_gates: isJAGorSS ? 1 : 2,
+        footplate: isJAGorSS ? 1 : 2,
+        crew_lobby: 1,
+        running_room: 1,
+        brake_van: 1
+      };
+    } else if (selectedPeriod === 'quarterly') {
+      targets = {
+        station_day: isJAGorSS ? 6 : 12,
+        station_night: 3,
+        lc_gates: isJAGorSS ? 3 : 6,
+        footplate: isJAGorSS ? 3 : 6,
+        crew_lobby: 1,
+        running_room: 1,
+        brake_van: 3
+      };
+    } else { // annually
+      targets = {
+        station_day: isJAGorSS ? 24 : 48,
+        station_night: 12,
+        lc_gates: isJAGorSS ? 12 : 24,
+        footplate: isJAGorSS ? 12 : 24,
+        crew_lobby: 4,
+        running_room: 4,
+        brake_van: 12,
+        annual_min: isJAGorSS ? 80 : 128
+      };
+    }
+
+    // Determine target months for filtering
+    let targetMonths: number[] = [];
+    if (selectedPeriod === 'monthly') {
+      targetMonths = [selectedMonth];
+    } else if (selectedPeriod === 'quarterly') {
+      const quarter = Math.floor((selectedMonth - 1) / 3) + 1;
+      targetMonths = quarter === 1 ? [1, 2, 3] : quarter === 2 ? [4, 5, 6] : quarter === 3 ? [7, 8, 9] : [10, 11, 12];
+    } else { // annually
+      targetMonths = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    }
+
+    // Filter detailed breakdown data for selected officer
+    const officerBreakdown = officerDetailedBreakdown.filter(d => d.designation === selectedOfficerDesignation);
+
+    // Sum function
+    const getSum = (assetTypes: string[], timeFilter?: 'DAY' | 'NIGHT') => {
+      return officerBreakdown
+        .filter(d => targetMonths.includes(d.month) && assetTypes.includes(d.asset_type) && (!timeFilter || d.inspection_time === timeFilter))
+        .reduce((sum, d) => sum + d.done_count, 0);
+    };
+
+    // Calculate done counts
+    let done = {
+      station_day: getSum(['STATION', 'CABIN'], 'DAY'),
+      station_night: getSum(['STATION', 'CABIN'], 'NIGHT'),
+      lc_gates: getSum(['LC_GATE']),
+      footplate: getSum(['FOOTPLATE']),
+      crew_lobby: 0,
+      running_room: 0,
+      brake_van: getSum(['BRAKE_VAN']),
+      total: 0
+    };
+
+    // Special logic: for monthly view, Crew Lobby & Running Room are quarterly to match Table 2's logic
+    if (selectedPeriod === 'monthly') {
+      const quarter = Math.floor((selectedMonth - 1) / 3) + 1;
+      const qMonths = quarter === 1 ? [1, 2, 3] : quarter === 2 ? [4, 5, 6] : quarter === 3 ? [7, 8, 9] : [10, 11, 12];
+      done.crew_lobby = officerBreakdown
+        .filter(d => qMonths.includes(d.month) && d.asset_type === 'CREW_LOBBY')
+        .reduce((sum, d) => sum + d.done_count, 0);
+      done.running_room = officerBreakdown
+        .filter(d => qMonths.includes(d.month) && d.asset_type === 'RUNNING_ROOM')
+        .reduce((sum, d) => sum + d.done_count, 0);
+    } else {
+      done.crew_lobby = getSum(['CREW_LOBBY']);
+      done.running_room = getSum(['RUNNING_ROOM']);
+    }
+
+    // Calculate total inspections in the target months
+    done.total = officerBreakdown
+      .filter(d => targetMonths.includes(d.month))
+      .reduce((sum, d) => sum + d.done_count, 0);
+
+    // Compute status met
+    const metrics = [
+      { key: 'station_day', label: 'Station Day', icon: '🚉', done: done.station_day, target: targets.station_day },
+      { key: 'station_night', label: 'Station Night', icon: '🌙', done: done.station_night, target: targets.station_night },
+      { key: 'lc_gates', label: 'Traffic LC Gates', icon: '🚧', done: done.lc_gates, target: targets.lc_gates },
+      { key: 'footplate', label: 'Footplate', icon: '🚂', done: done.footplate, target: targets.footplate },
+      { key: 'crew_lobby', label: selectedPeriod === 'monthly' ? 'Crew Lobby (Qtr)' : 'Crew Lobby', icon: '🏠', done: done.crew_lobby, target: targets.crew_lobby },
+      { key: 'running_room', label: selectedPeriod === 'monthly' ? 'Running Room (Qtr)' : 'Running Room', icon: '🛏️', done: done.running_room, target: targets.running_room },
+      { key: 'brake_van', label: 'Guard & Brake Van', icon: '🚃', done: done.brake_van, target: targets.brake_van }
+    ];
+
+    const allQuotaMet = metrics.every(m => m.done >= m.target);
+
+    // For annual target tracker check
+    let annualMinMet = true;
+    if (selectedPeriod === 'annually' && targets.annual_min) {
+      annualMinMet = done.total >= targets.annual_min;
+    }
+
+    return {
+      grade,
+      designation: selectedOfficerDesignation,
+      done,
+      targets,
+      metrics,
+      quotaMet: allQuotaMet && annualMinMet,
+      annualMinMet
+    };
+  };
+
+  const dashboardData = getSelectedOfficerDashboardData();
 
   // Excel Export
   const downloadExcel = () => {
@@ -1383,7 +1541,7 @@ export default function Home() {
           <img src="/ir.png" alt="SCoR Indian Railways Logo" style={{ height: '60px', width: 'auto', objectFit: 'contain', flexShrink: 0 }} />
           <div>
             <h1 className="brand-title">South Coast Railway - Visakhapatnam Division</h1>
-            <p className="brand-subtitle">Operating Officer Inspections</p>
+            <h4 className="brand-subtitle" style={{ fontStyle: 'normal', margin: '0.25rem 0 0 0', fontSize: '0.99rem', fontWeight: 700, color: 'var(--text-secondary)' }}>Operating Officer Inspections</h4>
           </div>
         </div>
 
@@ -1399,6 +1557,14 @@ export default function Home() {
             onClick={() => setActiveView('OFFICERS')}
           >
             Officer Quotas
+          </button>
+          <button
+            className="nav-btn"
+            onClick={handleLogout}
+            title="Sign out"
+            style={{ color: 'var(--danger)', borderLeft: '1px solid var(--border-color)', paddingLeft: '0.75rem', marginLeft: '0.25rem' }}
+          >
+            Sign Out
           </button>
         </nav>
       </header>
@@ -1815,9 +1981,44 @@ export default function Home() {
       ) : (
         /* Officer Performance View */
         <div className="content-panel">
-          <div className="report-header">
-            <h2 className="brand-title" style={{ fontSize: '1.5rem' }}>Officer Inspection Quotas</h2>
+          <div className="report-header" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: '1rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '1.5rem', marginBottom: '2rem' }}>
+            <h3 style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--text-primary)', margin: 0, fontFamily: 'var(--font-display)', letterSpacing: '-0.015em' }}>
+              Officer Inspection Quotas
+            </h3>
             <div className="officer-selectors" style={{ display: 'flex', gap: '1rem', alignItems: 'center', flexWrap: 'wrap', width: '100%' }}>
+              {/* Officer Dropdown */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <span className="form-label" style={{ margin: 0 }}>Officer</span>
+                <select
+                  className="filter-select"
+                  value={selectedOfficerDesignation}
+                  onChange={(e) => setSelectedOfficerDesignation(e.target.value)}
+                  style={{ padding: '0.5rem 1rem' }}
+                >
+                  <option value="" disabled>Select Officer</option>
+                  {officerMonthlyData.map(o => (
+                    <option key={o.designation} value={o.designation}>
+                      {o.designation}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Period Dropdown */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <span className="form-label" style={{ margin: 0 }}>Period</span>
+                <select
+                  className="filter-select"
+                  value={selectedPeriod}
+                  onChange={(e) => setSelectedPeriod(e.target.value as any)}
+                  style={{ padding: '0.5rem 1rem' }}
+                >
+                  <option value="monthly">Monthly</option>
+                  <option value="quarterly">Quarterly</option>
+                  <option value="annually">Annually</option>
+                </select>
+              </div>
+
               {/* Year Select */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                 <span className="form-label" style={{ margin: 0 }}>Year</span>
@@ -1834,22 +2035,26 @@ export default function Home() {
                 </select>
               </div>
 
-              {/* Month Select */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <span className="form-label" style={{ margin: 0 }}>Month</span>
-                <select
-                  className="filter-select"
-                  value={selectedMonth}
-                  onChange={(e) => setSelectedMonth(parseInt(e.target.value))}
-                  style={{ padding: '0.5rem 1rem' }}
-                >
-                  {Array.from({ length: 12 }, (_, i) => i + 1).map(m => (
-                    <option key={m} value={m}>
-                      {new Date(2000, m - 1).toLocaleString('default', { month: 'long' })}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {/* Month Select (only for Monthly and Quarterly) */}
+              {selectedPeriod !== 'annually' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <span className="form-label" style={{ margin: 0 }}>
+                    {selectedPeriod === 'quarterly' ? 'Qtr Ref Month' : 'Month'}
+                  </span>
+                  <select
+                    className="filter-select"
+                    value={selectedMonth}
+                    onChange={(e) => setSelectedMonth(parseInt(e.target.value))}
+                    style={{ padding: '0.5rem 1rem' }}
+                  >
+                    {Array.from({ length: 12 }, (_, i) => i + 1).map(m => (
+                      <option key={m} value={m}>
+                        {new Date(2000, m - 1).toLocaleString('default', { month: 'long' })}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               {/* Download Buttons for Officer Performance */}
               <div style={{ display: 'flex', gap: '0.5rem', marginLeft: 'auto' }}>
@@ -1864,142 +2069,302 @@ export default function Home() {
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '2.5rem' }}>
+
+            {/* Officer Quota Dashboard Section */}
+            {dashboardData ? (
+              <div style={{ background: 'var(--bg-card)', border: '1px solid var(--border-color)', borderRadius: '16px', padding: '2rem', backdropFilter: 'blur(var(--glass-blur))', boxShadow: '0 8px 32px 0 rgba(0, 0, 0, 0.3)' }}>
+                {/* Dashboard Header */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '2rem', borderBottom: '1px solid var(--border-color)', paddingBottom: '1.5rem', flexWrap: 'wrap', gap: '1.5rem' }}>
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flexWrap: 'wrap' }}>
+                      <h4 style={{ fontSize: '1.15rem', fontWeight: 700, margin: 0, background: 'linear-gradient(135deg, var(--text-primary) 30%, var(--accent) 100%)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', fontFamily: 'var(--font-display)' }}>
+                        {dashboardData.designation} Quota Dashboard
+                      </h4>
+                      <h4 className="badge badge-info" style={{ fontSize: '0.8rem', padding: '0.3rem 0.65rem', borderRadius: '8px', margin: 0, fontWeight: 500 }}>
+                        {dashboardData.grade === 'JA_GRADE' ? 'JA Grade (JAG)' : dashboardData.grade === 'SR_SCALE' ? 'Senior Scale (SS)' : 'Junior Scale (JS)'}
+                      </h4>
+                    </div>
+                    <p style={{ color: 'var(--text-secondary)', marginTop: '0.5rem', fontSize: '0.95rem' }}>
+                      Inspection performance analysis for the period: <strong style={{ color: 'var(--accent)' }}>
+                        {selectedPeriod === 'monthly' ? `${new Date(selectedYear, selectedMonth - 1).toLocaleString('default', { month: 'long', year: 'numeric' })}` :
+                          selectedPeriod === 'quarterly' ? `Quarter ${Math.floor((selectedMonth - 1) / 3) + 1} of ${selectedYear}` :
+                            `Year ${selectedYear}`}
+                      </strong>
+                    </p>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '1.5rem', alignItems: 'center' }}>
+                    <div style={{ textAlign: 'right' }}>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Done / Total Inspections</div>
+                      <div style={{ fontSize: '2rem', fontWeight: 800, color: 'var(--text-primary)' }}>
+                        {dashboardData.done.total}
+                      </div>
+                    </div>
+                    <div style={{ height: '40px', width: '1px', background: 'var(--border-color)' }}></div>
+                    <div>
+                      <span className={`badge ${dashboardData.quotaMet ? 'badge-done' : 'badge-pending'}`} style={{ fontSize: '0.85rem', padding: '0.35rem 0.85rem', borderRadius: '10px', boxShadow: dashboardData.quotaMet ? '0 0 15px var(--success-glow)' : '0 0 15px var(--warning-glow)', fontWeight: 600 }}>
+                        {dashboardData.quotaMet ? '🟢 Quota Met' : '🟠 Quota Pending'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Annual Minimum Required Target Tracker (Only shown if Annually) */}
+                {selectedPeriod === 'annually' && dashboardData.targets.annual_min && (
+                  <div style={{ background: 'hsla(217, 91%, 60%, 0.05)', border: '1px solid hsla(217, 91%, 60%, 0.2)', borderRadius: '12px', padding: '1.5rem', marginBottom: '2rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
+                      <span style={{ fontWeight: 600, fontSize: '1rem', color: 'var(--text-primary)' }}>
+                        Annual Target Progress (Minimum Required Inspections)
+                      </span>
+                      <span style={{ fontSize: '1.1rem', fontWeight: 700, color: dashboardData.done.total >= dashboardData.targets.annual_min ? 'var(--success)' : 'var(--warning)' }}>
+                        {dashboardData.done.total} / {dashboardData.targets.annual_min} Inspections
+                      </span>
+                    </div>
+                    <div style={{ width: '100%', height: '12px', background: 'var(--border-color)', borderRadius: '6px', overflow: 'hidden' }}>
+                      <div
+                        style={{
+                          width: `${Math.min(100, (dashboardData.done.total / dashboardData.targets.annual_min) * 100)}%`,
+                          height: '100%',
+                          background: dashboardData.done.total >= dashboardData.targets.annual_min ? 'var(--success)' : 'var(--accent)',
+                          borderRadius: '6px',
+                          transition: 'width 0.8s ease-in-out'
+                        }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '0.5rem', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                      <span>0%</span>
+                      <span>Target Met at {dashboardData.targets.annual_min}</span>
+                      <span>{Math.round((dashboardData.done.total / dashboardData.targets.annual_min) * 100)}%</span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Grid of Quota Cards */}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: '0.75rem' }}>
+                  {dashboardData.metrics.map(m => {
+                    const percent = m.target > 0 ? Math.min(100, Math.round((m.done / m.target) * 100)) : 0;
+                    const isMet = m.done >= m.target;
+                    return (
+                      <div
+                        key={m.key}
+                        style={{
+                          background: 'var(--bg-card-hover)',
+                          border: `1px solid ${isMet ? 'var(--success-glow)' : 'var(--border-color)'}`,
+                          borderRadius: '8px',
+                          padding: '0.6rem',
+                          transition: 'var(--transition-smooth)',
+                          position: 'relative',
+                          overflow: 'hidden',
+                          boxShadow: isMet ? '0 4px 20px -8px var(--success-glow)' : 'none',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          justifyContent: 'space-between',
+                          minHeight: '88px'
+                        }}
+                      >
+                        {isMet && (
+                          <div style={{ position: 'absolute', top: 0, right: 0, width: '60px', height: '60px', background: 'var(--success)', opacity: 0.05, filter: 'blur(30px)', borderRadius: '50%' }} />
+                        )}
+
+                        {/* Title & Badge */}
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '0.5rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
+                            <span style={{ fontSize: '1rem' }}>{m.icon}</span>
+                            <span style={{ fontWeight: 600, fontSize: '0.78rem', color: 'var(--text-primary)', lineHeight: 1.15 }}>{m.label}</span>
+                          </div>
+                          <span className={`badge ${isMet ? 'badge-done' : 'badge-pending'}`} style={{ fontSize: '0.58rem', padding: '0.1rem 0.25rem', borderRadius: '4px' }}>
+                            {isMet ? 'Met' : 'Pending'}
+                          </span>
+                        </div>
+
+                        {/* Numbers & Progress Bar at bottom */}
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', marginTop: 'auto' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+                            <span style={{ fontSize: '1.1rem', fontWeight: 800, color: 'var(--text-primary)' }}>{m.done} <span style={{ fontSize: '0.65rem', color: 'var(--text-muted)', fontWeight: 400 }}>/ {m.target}</span></span>
+                            <span style={{ fontSize: '0.75rem', fontWeight: 600, color: isMet ? 'var(--success)' : 'var(--text-secondary)' }}>{percent}%</span>
+                          </div>
+
+                          <div style={{ width: '100%', height: '4px', background: 'var(--border-color)', borderRadius: '4px', overflow: 'hidden' }}>
+                            <div
+                              style={{
+                                width: `${percent}%`,
+                                height: '100%',
+                                background: isMet ? 'var(--success)' : 'var(--accent)',
+                                borderRadius: '4px',
+                                transition: 'width 0.5s ease-in-out'
+                              }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div style={{ textAlign: 'center', padding: '3rem', background: 'var(--bg-card)', border: '1px solid var(--border-color)', borderRadius: '16px', color: 'var(--text-muted)' }}>
+                Select an officer designation from the dropdown to load the quota progress dashboard.
+              </div>
+            )}
+
+            {/* Table Toggle Actions */}
+            <div style={{ display: 'flex', gap: '1rem', flexWrap: 'wrap', borderTop: '1px solid var(--border-color)', paddingTop: '2rem' }}>
+              <button
+                className="btn btn-secondary"
+                onClick={() => setShowMonthlySummaryTable(!showMonthlySummaryTable)}
+                style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', padding: '0.6rem 1.2rem', borderRadius: '8px' }}
+              >
+                {showMonthlySummaryTable ? 'Hide' : 'Show'} Monthly Inspection Summary Table (Jan-Dec)
+              </button>
+              <button
+                className="btn btn-secondary"
+                onClick={() => setShowMonthlyProgressTable(!showMonthlyProgressTable)}
+                style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', padding: '0.6rem 1.2rem', borderRadius: '8px' }}
+              >
+                {showMonthlyProgressTable ? 'Hide' : 'Show'} Monthly Quota Progress Board Table
+              </button>
+            </div>
+
             {/* Table 1.5: Monthly Breakdown (Jan-Dec) */}
-            <section>
-              <h3 className="card-title" style={{ marginBottom: '1rem', color: 'var(--accent)' }}>
-                Monthly Inspection Summary (Jan-Dec, {selectedYear})
-              </h3>
-              <div className="table-wrapper">
-                <table className="data-table monthly-summary-table">
-                  <thead>
-                    <tr>
-                      <th>Designation</th>
-                      <th>Grade</th>
-                      <th style={{ textAlign: 'center' }}>Jan</th>
-                      <th style={{ textAlign: 'center' }}>Feb</th>
-                      <th style={{ textAlign: 'center' }}>Mar</th>
-                      <th style={{ textAlign: 'center' }}>Apr</th>
-                      <th style={{ textAlign: 'center' }}>May</th>
-                      <th style={{ textAlign: 'center' }}>Jun</th>
-                      <th style={{ textAlign: 'center' }}>Jul</th>
-                      <th style={{ textAlign: 'center' }}>Aug</th>
-                      <th style={{ textAlign: 'center' }}>Sep</th>
-                      <th style={{ textAlign: 'center' }}>Oct</th>
-                      <th style={{ textAlign: 'center' }}>Nov</th>
-                      <th style={{ textAlign: 'center' }}>Dec</th>
-                      <th style={{ textAlign: 'center' }}>Total</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {officerBreakdownData.map(off => {
-                      const totalCount =
-                        off.jan + off.feb + off.mar + off.apr + off.may + off.jun +
-                        off.jul + off.aug + off.sep + off.oct + off.nov + off.dec;
-                      return (
-                        <tr key={off.designation}>
+            {showMonthlySummaryTable && (
+              <section style={{ animation: 'fadeIn 0.3s ease-in-out' }}>
+                <h3 className="card-title" style={{ marginBottom: '1rem', color: 'var(--accent)' }}>
+                  Monthly Inspection Summary (Jan-Dec, {selectedYear})
+                </h3>
+                <div className="table-wrapper">
+                  <table className="data-table monthly-summary-table">
+                    <thead>
+                      <tr>
+                        <th>Designation</th>
+                        <th>Grade</th>
+                        <th style={{ textAlign: 'center' }}>Jan</th>
+                        <th style={{ textAlign: 'center' }}>Feb</th>
+                        <th style={{ textAlign: 'center' }}>Mar</th>
+                        <th style={{ textAlign: 'center' }}>Apr</th>
+                        <th style={{ textAlign: 'center' }}>May</th>
+                        <th style={{ textAlign: 'center' }}>Jun</th>
+                        <th style={{ textAlign: 'center' }}>Jul</th>
+                        <th style={{ textAlign: 'center' }}>Aug</th>
+                        <th style={{ textAlign: 'center' }}>Sep</th>
+                        <th style={{ textAlign: 'center' }}>Oct</th>
+                        <th style={{ textAlign: 'center' }}>Nov</th>
+                        <th style={{ textAlign: 'center' }}>Dec</th>
+                        <th style={{ textAlign: 'center' }}>Total</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {officerBreakdownData.map(off => {
+                        const totalCount =
+                          off.jan + off.feb + off.mar + off.apr + off.may + off.jun +
+                          off.jul + off.aug + off.sep + off.oct + off.nov + off.dec;
+                        return (
+                          <tr key={off.designation} style={{ background: off.designation === selectedOfficerDesignation ? 'var(--accent-glow)' : 'transparent' }}>
+                            <td style={{ fontWeight: 600 }}>{off.designation}</td>
+                            <td>
+                              <span className="badge badge-info" style={{ fontSize: '0.7rem' }}>
+                                {off.grade === 'JA_GRADE' ? 'JAG' : off.grade === 'SR_SCALE' ? 'SS' : 'JS'}
+                              </span>
+                            </td>
+                            <td style={{ textAlign: 'center', fontWeight: off.jan > 0 ? 600 : 400, color: off.jan > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.jan > 0 ? off.jan : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.feb > 0 ? 600 : 400, color: off.feb > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.feb > 0 ? off.feb : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.mar > 0 ? 600 : 400, color: off.mar > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.mar > 0 ? off.mar : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.apr > 0 ? 600 : 400, color: off.apr > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.apr > 0 ? off.apr : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.may > 0 ? 600 : 400, color: off.may > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.may > 0 ? off.may : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.jun > 0 ? 600 : 400, color: off.jun > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.jun > 0 ? off.jun : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.jul > 0 ? 600 : 400, color: off.jul > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.jul > 0 ? off.jul : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.aug > 0 ? 600 : 400, color: off.aug > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.aug > 0 ? off.aug : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.sep > 0 ? 600 : 400, color: off.sep > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.sep > 0 ? off.sep : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.oct > 0 ? 600 : 400, color: off.oct > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.oct > 0 ? off.oct : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.nov > 0 ? 600 : 400, color: off.nov > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.nov > 0 ? off.nov : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: off.dec > 0 ? 600 : 400, color: off.dec > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.dec > 0 ? off.dec : '-'}</td>
+                            <td style={{ textAlign: 'center', fontWeight: 700, color: totalCount > 0 ? 'var(--accent)' : 'var(--text-muted)' }}>{totalCount > 0 ? totalCount : '-'}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+
+            {/* Table 2: Monthly detailed quota board */}
+            {showMonthlyProgressTable && (
+              <section style={{ animation: 'fadeIn 0.3s ease-in-out' }}>
+                <h3 className="card-title" style={{ marginBottom: '1rem', color: 'var(--accent)' }}>
+                  Monthly Quota Progress board - {new Date(selectedYear, selectedMonth - 1).toLocaleString('default', { month: 'long', year: 'numeric' })}
+                </h3>
+                <div className="quota-table-wrapper">
+                  <table className="data-table quota-progress-table">
+                    <thead>
+                      <tr>
+                        <th>Designation</th>
+                        <th>Grade</th>
+                        <th>Stn Day</th>
+                        <th>Stn Night</th>
+                        <th>LC Gates</th>
+                        <th>Footplate</th>
+                        <th>Crew Lobby <span style={{ fontSize: '0.65rem', opacity: 0.7 }}>(Qtr)</span></th>
+                        <th>Running Room <span style={{ fontSize: '0.65rem', opacity: 0.7 }}>(Qtr)</span></th>
+                        <th>Brake Van</th>
+                        <th>Overall Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {officerMonthlyData.map(off => (
+                        <tr key={off.designation} style={{ background: off.designation === selectedOfficerDesignation ? 'var(--accent-glow)' : 'transparent' }}>
                           <td style={{ fontWeight: 600 }}>{off.designation}</td>
                           <td>
                             <span className="badge badge-info" style={{ fontSize: '0.7rem' }}>
                               {off.grade === 'JA_GRADE' ? 'JAG' : off.grade === 'SR_SCALE' ? 'SS' : 'JS'}
                             </span>
                           </td>
-                          <td style={{ textAlign: 'center', fontWeight: off.jan > 0 ? 600 : 400, color: off.jan > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.jan > 0 ? off.jan : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.feb > 0 ? 600 : 400, color: off.feb > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.feb > 0 ? off.feb : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.mar > 0 ? 600 : 400, color: off.mar > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.mar > 0 ? off.mar : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.apr > 0 ? 600 : 400, color: off.apr > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.apr > 0 ? off.apr : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.may > 0 ? 600 : 400, color: off.may > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.may > 0 ? off.may : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.jun > 0 ? 600 : 400, color: off.jun > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.jun > 0 ? off.jun : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.jul > 0 ? 600 : 400, color: off.jul > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.jul > 0 ? off.jul : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.aug > 0 ? 600 : 400, color: off.aug > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.aug > 0 ? off.aug : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.sep > 0 ? 600 : 400, color: off.sep > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.sep > 0 ? off.sep : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.oct > 0 ? 600 : 400, color: off.oct > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.oct > 0 ? off.oct : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.nov > 0 ? 600 : 400, color: off.nov > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.nov > 0 ? off.nov : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: off.dec > 0 ? 600 : 400, color: off.dec > 0 ? 'var(--text-primary)' : 'var(--text-muted)' }}>{off.dec > 0 ? off.dec : '-'}</td>
-                          <td style={{ textAlign: 'center', fontWeight: 700, color: totalCount > 0 ? 'var(--accent)' : 'var(--text-muted)' }}>{totalCount > 0 ? totalCount : '-'}</td>
+                          <td>
+                            <span className={`quota-value ${off.station_day_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
+                              {off.station_day_done} / {off.station_day_quota}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`quota-value ${off.station_night_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
+                              {off.station_night_done} / {off.station_night_quota}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`quota-value ${off.lc_gates_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
+                              {off.lc_gates_done} / {off.lc_gates_quota}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`quota-value ${off.footplate_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
+                              {off.footplate_done} / {off.footplate_quota}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`quota-value ${off.crew_lobby_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
+                              {off.crew_lobby_quarter_done} / {off.crew_lobby_quota}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`quota-value ${off.running_room_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
+                              {off.running_room_quarter_done} / {off.running_room_quota}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`quota-value ${off.brake_van_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
+                              {off.brake_van_done} / {off.brake_van_quota}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`badge ${off.quota_met ? 'badge-done' : 'badge-pending'}`}>
+                              {off.quota_met ? 'Quota Met' : 'Quota Pending'}
+                            </span>
+                          </td>
                         </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            {/* Table 2: Monthly detailed quota board */}
-            <section>
-              <h3 className="card-title" style={{ marginBottom: '1rem', color: 'var(--accent)' }}>
-                Monthly Quota Progress board - {new Date(selectedYear, selectedMonth - 1).toLocaleString('default', { month: 'long', year: 'numeric' })}
-              </h3>
-              <div className="quota-table-wrapper">
-                <table className="data-table quota-progress-table">
-                  <thead>
-                    <tr>
-                      <th>Designation</th>
-                      <th>Grade</th>
-                      <th>Stn Day</th>
-                      <th>Stn Night</th>
-                      <th>LC Gates</th>
-                      <th>Footplate</th>
-                      <th>Crew Lobby <span style={{ fontSize: '0.65rem', opacity: 0.7 }}>(Qtr)</span></th>
-                      <th>Running Room <span style={{ fontSize: '0.65rem', opacity: 0.7 }}>(Qtr)</span></th>
-                      <th>Brake Van</th>
-                      <th>Overall Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {officerMonthlyData.map(off => (
-                      <tr key={off.designation}>
-                        <td style={{ fontWeight: 600 }}>{off.designation}</td>
-                        <td>
-                          <span className="badge badge-info" style={{ fontSize: '0.7rem' }}>
-                            {off.grade === 'JA_GRADE' ? 'JAG' : off.grade === 'SR_SCALE' ? 'SS' : 'JS'}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`quota-value ${off.station_day_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
-                            {off.station_day_done} / {off.station_day_quota}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`quota-value ${off.station_night_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
-                            {off.station_night_done} / {off.station_night_quota}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`quota-value ${off.lc_gates_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
-                            {off.lc_gates_done} / {off.lc_gates_quota}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`quota-value ${off.footplate_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
-                            {off.footplate_done} / {off.footplate_quota}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`quota-value ${off.crew_lobby_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
-                            {off.crew_lobby_quarter_done} / {off.crew_lobby_quota}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`quota-value ${off.running_room_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
-                            {off.running_room_quarter_done} / {off.running_room_quota}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`quota-value ${off.brake_van_met ? 'met' : 'unmet'}`} style={{ fontWeight: 600 }}>
-                            {off.brake_van_done} / {off.brake_van_quota}
-                          </span>
-                        </td>
-                        <td>
-                          <span className={`badge ${off.quota_met ? 'badge-done' : 'badge-pending'}`}>
-                            {off.quota_met ? 'Quota Met' : 'Quota Pending'}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
           </div>
         </div>
       )}

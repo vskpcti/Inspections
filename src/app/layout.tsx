@@ -15,6 +15,11 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "SCoR VSKP Division - Operating Officer Inspection Portal",
   description: "Official inspection status tracking and performance monitoring portal for Operating Officers in the VSKP Division of South Coast Railway (SCoR).",
+  icons: {
+    icon: '/ir.png',
+    shortcut: '/ir.png',
+    apple: '/ir.png',
+  },
 };
 
 export default function RootLayout({

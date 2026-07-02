@@ -176,12 +176,28 @@ export async function GET(request: NextRequest) {
     `;
     const breakdownResult = await pool.query(breakdownQuery, [year]);
 
+    // 6. Get detailed inspection counts for the selected year grouped by officer, month, asset type, and time
+    const detailedQuery = `
+      SELECT 
+        i.inspected_by as designation,
+        EXTRACT(MONTH FROM i.done_date)::int as month,
+        a.type as asset_type,
+        i.inspection_time,
+        COUNT(i.id)::int as done_count
+      FROM inspections i
+      JOIN assets a ON i.asset_id = a.id
+      WHERE EXTRACT(YEAR FROM i.done_date) = $1
+      GROUP BY i.inspected_by, EXTRACT(MONTH FROM i.done_date), a.type, i.inspection_time;
+    `;
+    const detailedResult = await pool.query(detailedQuery, [year]);
+
     return NextResponse.json({
       year,
       month,
       yearly: yearlyData,
       monthly: monthlyData,
-      breakdown: breakdownResult.rows
+      breakdown: breakdownResult.rows,
+      detailedBreakdown: detailedResult.rows
     });
   } catch (error) {
     console.error('Error fetching officers data:', error);
